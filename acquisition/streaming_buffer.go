@@ -14,14 +14,72 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/minio/sio"
 	"github.com/mvt-project/androidqf/adb"
 )
 
 var ErrStreamingBufferMemoryLimit = errors.New("streaming buffer memory limit exceeded")
+
+// ErrUnboundedPseudoFile reports a pull from a kernel pseudo-filesystem that
+// did not reach end of file within the allowed time or size.
+var ErrUnboundedPseudoFile = errors.New("pseudo-file did not reach end of file")
+
+// Files on kernel pseudo-filesystems can behave like streams rather than
+// regular files: reading /proc/kmsg, for example, blocks waiting for new
+// kernel messages and never returns end of file. Pulls from these locations
+// are bounded in time and size so that one such file cannot stall the
+// acquisition. Genuine pseudo-files are generated in memory by the kernel and
+// are far smaller and faster than these limits.
+var (
+	pseudoFilePullTimeout        = 2 * time.Minute
+	pseudoFilePullMaxBytes int64 = 64 << 20
+	// pseudoFilePullWaitDelay bounds how long Wait blocks for adb's output
+	// pipe to close after the adb process has been stopped.
+	pseudoFilePullWaitDelay = 5 * time.Second
+)
+
+var pseudoFilesystemPrefixes = []string{"/proc/", "/sys/", "/dev/", "/d/"}
+
+var errPseudoFileTimeout = errors.New("pseudo-file pull timed out")
+
+// isPseudoFilePath reports whether remotePath lies on a kernel pseudo-
+// filesystem whose reads are bounded by pullToWriter.
+func isPseudoFilePath(remotePath string) bool {
+	cleaned := path.Clean(remotePath) + "/"
+	for _, prefix := range pseudoFilesystemPrefixes {
+		if strings.HasPrefix(cleaned, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// limitedWriter fails a write that would exceed the remaining byte budget and
+// calls onExceed so the producing process can be stopped.
+type limitedWriter struct {
+	writer    io.Writer
+	remaining int64
+	exceeded  bool
+	onExceed  func()
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > lw.remaining {
+		lw.exceeded = true
+		if lw.onExceed != nil {
+			lw.onExceed()
+		}
+		return 0, ErrUnboundedPseudoFile
+	}
+	n, err := lw.writer.Write(p)
+	lw.remaining -= int64(n)
+	return n, err
+}
 
 // StreamingBuffer manages in-memory buffering for direct streaming operations
 type StreamingBuffer struct {
@@ -156,14 +214,18 @@ func (sp *StreamingPuller) SetContext(ctx context.Context) {
 	sp.ctxMu.Unlock()
 }
 
-func (sp *StreamingPuller) command(args ...string) *exec.Cmd {
+func (sp *StreamingPuller) currentContext() context.Context {
 	sp.ctxMu.RLock()
 	ctx := sp.ctx
 	sp.ctxMu.RUnlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return exec.CommandContext(ctx, sp.adbPath, args...)
+	return ctx
+}
+
+func (sp *StreamingPuller) command(args ...string) *exec.Cmd {
+	return exec.CommandContext(sp.currentContext(), sp.adbPath, args...)
 }
 
 // PullToBuffer pulls a file from device directly into memory buffer
@@ -219,10 +281,37 @@ func (sp *StreamingPuller) pullToWriter(remotePath string, writer io.Writer, roo
 		args = append([]string{"-s", sp.serial}, args...)
 	}
 
-	cmd := sp.command(args...)
-	cmd.Stdout = writer
+	if !isPseudoFilePath(remotePath) {
+		cmd := sp.command(args...)
+		cmd.Stdout = writer
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("failed to pull %q to writer: %v", remotePath, err)
+		}
+		return nil
+	}
+
+	ctx, cancelTimeout := context.WithTimeoutCause(sp.currentContext(), pseudoFilePullTimeout, errPseudoFileTimeout)
+	defer cancelTimeout()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	limited := &limitedWriter{
+		writer:    writer,
+		remaining: pseudoFilePullMaxBytes,
+		onExceed:  cancel,
+	}
+	cmd := exec.CommandContext(ctx, sp.adbPath, args...)
+	cmd.Stdout = limited
+	cmd.WaitDelay = pseudoFilePullWaitDelay
 
 	err := cmd.Run()
+	// Run waits for the stdout copy to finish, so limited.exceeded is final.
+	if limited.exceeded {
+		return fmt.Errorf("failed to pull %q: %w: stopped after %d bytes", remotePath, ErrUnboundedPseudoFile, pseudoFilePullMaxBytes)
+	}
+	if errors.Is(context.Cause(ctx), errPseudoFileTimeout) {
+		return fmt.Errorf("failed to pull %q: %w: stopped after %s", remotePath, ErrUnboundedPseudoFile, pseudoFilePullTimeout)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to pull %q to writer: %v", remotePath, err)
 	}
