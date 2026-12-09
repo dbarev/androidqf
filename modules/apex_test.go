@@ -50,6 +50,7 @@ case "$*" in
     case "$*" in
       *"/system/apex/test.apex"*) cat "$APEX_TEST_DIR/factory" ;;
       *"/product/apex/test.capex"*) cat "$APEX_TEST_DIR/compressed" ;;
+      *"/system/system_ext/apex/com.android.vndk.v31.apex"*) cat "$APEX_TEST_DIR/factory" ;;
       *"/data/apex/active/test.apex"*) cat "$APEX_TEST_DIR/active"; exit "${APEX_TEST_PULL_EXIT:-0}" ;;
       *) exit 98 ;;
     esac ;;
@@ -268,8 +269,35 @@ func TestApexDirectoriesAndOldAndroid(t *testing.T) {
 	})
 }
 
+func TestApexAcceptsMergedPartitionPaths(t *testing.T) {
+	for devicePath, want := range map[string]string{
+		"/system/system_ext/apex/com.android.vndk.v31.apex": "apex/files/system/system_ext/apex/com.android.vndk.v31.apex",
+		"/system/product/apex/com.example.product.apex":     "apex/files/system/product/apex/com.example.product.apex",
+		"/vendor/odm/apex/com.example.odm.capex":            "apex/files/vendor/odm/apex/com.example.odm.capex",
+	} {
+		got, err := apexArchivePath(devicePath)
+		if err != nil || got != want {
+			t.Fatalf("apexArchivePath(%q) = %q, %v; want %q", devicePath, got, err, want)
+		}
+	}
+}
+
+func TestApexCollectsContainerFromMergedSystemExt(t *testing.T) {
+	const inventory = `<apex-info-list><apex-info moduleName="com.android.vndk.v31" modulePath="/system/system_ext/apex/com.android.vndk.v31.apex" preinstalledModulePath="/system/system_ext/apex/com.android.vndk.v31.apex" versionCode="1" isFactory="true" isActive="true"/></apex-info-list>`
+	acq, identity := apexTestDevice(t, inventory, false)
+	if err := NewApex().Run(acq, &Options{}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	manifest, files := readApexTestArchive(t, acq, identity)
+	const archivePath = "apex/files/system/system_ext/apex/com.android.vndk.v31.apex"
+	if manifest.Status != "completed" || len(manifest.Files) != 1 || manifest.Files[0].Status != "collected" ||
+		manifest.Files[0].ArchivePath != archivePath || string(files[archivePath]) != "factory\x00APEX\xff" {
+		t.Fatalf("merged system_ext container was not collected: %+v", manifest)
+	}
+}
+
 func TestApexRejectsUnsafeInventoryPaths(t *testing.T) {
-	for _, devicePath := range []string{"/data/secret.apex", "/system/apex/../../secret.apex", "relative.apex", "/system/apex\\secret.apex", "/system/apex/", "/data/apex\x00/foo.apex"} {
+	for _, devicePath := range []string{"/data/secret.apex", "/system/apex/../../secret.apex", "relative.apex", "/system/apex\\secret.apex", "/system/apex/", "/data/apex\x00/foo.apex", "/system/system_ext/secret.apex", "/system/system_ext/apex/../../secret.apex", "/system/product/secret.apex", "/vendor/odm/secret.apex"} {
 		if _, err := apexArchivePath(devicePath); err == nil {
 			t.Fatalf("unsafe path accepted: %q", devicePath)
 		}
