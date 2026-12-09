@@ -25,6 +25,18 @@ var apexFactoryRoots = []string{
 	"/vendor/apex", "/odm/apex", "/oem/apex",
 }
 
+// When a device has no separate system_ext, product or odm partition, that
+// content is merged into its parent partition and the usual mount point is a
+// symlink: /system_ext -> /system/system_ext, /product -> /system/product and
+// /odm -> /vendor/odm. The APEX inventory reports the resolved path (for
+// example /system/system_ext/apex/com.android.vndk.v31.apex on a Galaxy A53),
+// so these locations are accepted as container directories too. They are not
+// added to the fallback directory scan, which already reaches the same files
+// through the symlinks and would otherwise collect them twice.
+var apexMergedPartitionRoots = []string{
+	"/system/system_ext/apex", "/system/product/apex", "/vendor/odm/apex",
+}
+
 type Apex struct{}
 
 func NewApex() *Apex         { return &Apex{} }
@@ -226,6 +238,7 @@ func apexArchivePath(devicePath string) (string, error) {
 		return "", fmt.Errorf("unsafe APEX path %q", devicePath)
 	}
 	roots := append([]string{"/data/apex"}, apexFactoryRoots...)
+	roots = append(roots, apexMergedPartitionRoots...)
 	for _, root := range roots {
 		if _, err := relativeDeviceChild(root, devicePath); err == nil {
 			return "apex/files/" + strings.TrimPrefix(devicePath, "/"), nil
