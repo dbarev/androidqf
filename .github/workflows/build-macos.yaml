@@ -70,10 +70,10 @@ jobs:
                   ./build/androidqf_darwin_universal -version
                   ./build/androidqf_darwin_universal -list
 
+            # The collector runs on the phone and uses Linux-only syscall fields,
+            # so its tests stay on the Linux CI workflow.
             - name: Run tests
-              run: |
-                  go test -race ./...
-                  (cd android-collector && go test -race ./...)
+              run: go test -race ./...
 
             - name: Collect artifacts
               run: |
